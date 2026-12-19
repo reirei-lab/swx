@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public enum ProductType: Sendable {
     case executable
@@ -19,7 +24,18 @@ public enum RunnerError: Error {
     case multipleExecutables([String])
     case noExecutables
     case buildFailed(String)
-    case executionFailed(Int32)
+}
+
+private struct ExecutableLaunchError: LocalizedError, CustomStringConvertible {
+    let action: String
+    let path: String
+    let code: Int32
+
+    var description: String {
+        "Could not \(action) '\(path)': \(String(cString: strerror(code)))"
+    }
+
+    var errorDescription: String? { description }
 }
 
 public struct Runner: Sendable {
@@ -75,23 +91,28 @@ public struct Runner: Sendable {
         }
     }
 
-    public func run(executable: String, arguments: [String]) throws {
+    public func replaceProcess(executable: String, arguments: [String]) throws -> Never {
         let path = executablePath(name: executable)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-
-        // Inherit stdio so that MCP servers can communicate via stdin/stdout
-        process.standardInput = FileHandle.standardInput
-        process.standardOutput = FileHandle.standardOutput
-        process.standardError = FileHandle.standardError
-
-        try process.run()
-        process.waitUntilExit()
-
-        if process.terminationStatus != 0 {
-            throw RunnerError.executionFailed(process.terminationStatus)
+        var argv: [UnsafeMutablePointer<CChar>?] = []
+        defer {
+            for pointer in argv {
+                free(pointer)
+            }
         }
+
+        for argument in [path] + arguments {
+            guard let pointer = strdup(argument) else {
+                let code = errno
+                throw ExecutableLaunchError(action: "allocate arguments for", path: path, code: code)
+            }
+            argv.append(pointer)
+        }
+        argv.append(nil)
+
+        // Keep the foreground process group and inherited stdio (including for MCP).
+        execv(path, argv)
+        let code = errno
+        throw ExecutableLaunchError(action: "execute", path: path, code: code)
     }
 
     public func fetchProducts() throws -> [ProductInfo] {

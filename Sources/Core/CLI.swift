@@ -47,9 +47,9 @@ public struct SwxCommand: ParsableCommand {
         switch action {
         case .listExecutables(let names):
             printExecutables(names)
-        case .run(let executable, _):
+        case .run(let executable, let arguments):
             try runner.build()
-            try runner.run(executable: executable, arguments: passedArguments)
+            try runner.replaceProcess(executable: executable, arguments: arguments)
         }
     }
 
