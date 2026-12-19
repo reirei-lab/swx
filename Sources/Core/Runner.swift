@@ -109,7 +109,7 @@ public struct Runner: Sendable {
         }
         argv.append(nil)
 
-        // Keep the launcher in the foreground process group by replacing it in place.
+        // Keep the foreground process group and inherited stdio (including for MCP).
         execv(path, argv)
         let code = errno
         throw ExecutableLaunchError(action: "execute", path: path, code: code)
