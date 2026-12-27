@@ -20,10 +20,39 @@ public struct SwxCommand: ParsableCommand {
     @Flag(name: .long, help: "List available executables in the package")
     public var listExecutables: Bool = false
 
+    @Option(name: .long, help: "macOS code signing identity or certificate fingerprint")
+    public var signIdentity: String?
+
+    @Option(name: .long, help: "macOS code signing identifier")
+    public var signIdentifier: String?
+
     @Argument(parsing: .allUnrecognized, help: "Arguments to pass to the executable (after --)")
     public var arguments: [String] = []
 
     public init() {}
+
+    public mutating func validate() throws {
+        let hasSignIdentity = signIdentity != nil
+        let hasSignIdentifier = signIdentifier != nil
+
+        if hasSignIdentity != hasSignIdentifier {
+            throw ValidationError("--sign-identity and --sign-identifier must be specified together")
+        }
+        if signIdentity?.isEmpty == true {
+            throw ValidationError("--sign-identity must not be empty")
+        }
+        if signIdentifier?.isEmpty == true {
+            throw ValidationError("--sign-identifier must not be empty")
+        }
+        if listExecutables, hasSignIdentity {
+            throw ValidationError("--sign-identity and --sign-identifier cannot be used with --list-executables")
+        }
+        #if !canImport(Darwin)
+        if hasSignIdentity {
+            throw ValidationError("--sign-identity and --sign-identifier are supported only on macOS")
+        }
+        #endif
+    }
 
     public mutating func run() throws {
         let spec = try PackageSpec.parse(package)
@@ -49,7 +78,21 @@ public struct SwxCommand: ParsableCommand {
             printExecutables(names)
         case .run(let executable, let arguments):
             try runner.build()
-            try runner.replaceProcess(executable: executable, arguments: arguments)
+            let executionPath: String?
+            if let signIdentity, let signIdentifier {
+                executionPath = try runner.signExecutable(
+                    named: executable,
+                    identity: signIdentity,
+                    identifier: signIdentifier
+                )
+            } else {
+                executionPath = nil
+            }
+            try runner.replaceProcess(
+                executable: executable,
+                arguments: arguments,
+                executionPath: executionPath
+            )
         }
     }
 

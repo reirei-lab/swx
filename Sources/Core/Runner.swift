@@ -1,5 +1,6 @@
 import Foundation
 #if canImport(Darwin)
+import CryptoKit
 import Darwin
 #else
 import Glibc
@@ -19,6 +20,34 @@ public struct ProductInfo: Sendable {
         self.type = type
     }
 }
+
+enum SigningError: Error, Equatable {
+    case unsupportedPlatform
+    case codesignFailed(Int32)
+    case renameFailed(source: String, destination: String, code: Int32)
+}
+
+extension SigningError: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedPlatform:
+            return "Explicit code signing is supported only on macOS"
+        case .codesignFailed(let status):
+            return "codesign failed with exit status \(status)"
+        case .renameFailed(let source, let destination, let code):
+            return "Could not move signed executable from '\(source)' to '\(destination)': \(String(cString: strerror(code)))"
+        }
+    }
+}
+
+#if canImport(Darwin)
+func signedOutputFileName(productName: String, identity: String, identifier: String) -> String {
+    let input = [productName, identity, identifier].joined(separator: "\0")
+    let digest = SHA256.hash(data: Data(input.utf8))
+    let hex = digest.map { String(format: "%02x", $0) }.joined()
+    return ".swx-signed-\(hex)"
+}
+#endif
 
 public enum RunnerError: Error {
     case multipleExecutables([String])
@@ -92,7 +121,17 @@ public struct Runner: Sendable {
     }
 
     public func replaceProcess(executable: String, arguments: [String]) throws -> Never {
-        let path = executablePath(name: executable)
+        try replaceProcess(executable: executable, arguments: arguments, executionPath: nil)
+    }
+
+    func replaceProcess(
+        executable: String,
+        arguments: [String],
+        executionPath: String?
+    ) throws -> Never {
+        let productPath = executablePath(name: executable)
+        let launchPath = executionPath ?? productPath
+
         var argv: [UnsafeMutablePointer<CChar>?] = []
         defer {
             for pointer in argv {
@@ -100,19 +139,78 @@ public struct Runner: Sendable {
             }
         }
 
-        for argument in [path] + arguments {
+        for argument in [productPath] + arguments {
             guard let pointer = strdup(argument) else {
                 let code = errno
-                throw ExecutableLaunchError(action: "allocate arguments for", path: path, code: code)
+                throw ExecutableLaunchError(action: "allocate arguments for", path: launchPath, code: code)
             }
             argv.append(pointer)
         }
         argv.append(nil)
 
         // Keep the foreground process group and inherited stdio (including for MCP).
-        execv(path, argv)
+        execv(launchPath, argv)
         let code = errno
-        throw ExecutableLaunchError(action: "execute", path: path, code: code)
+        throw ExecutableLaunchError(action: "execute", path: launchPath, code: code)
+    }
+
+    func signExecutable(named name: String, identity: String, identifier: String) throws -> String {
+        #if canImport(Darwin)
+        let sourceURL = URL(fileURLWithPath: executablePath(name: name)).resolvingSymlinksInPath()
+        let directoryURL = sourceURL.deletingLastPathComponent()
+        let temporaryURL = directoryURL.appendingPathComponent(
+            ".\(sourceURL.lastPathComponent).swx-signing-\(UUID().uuidString)"
+        )
+        var didRename = false
+        defer {
+            if didRename == false {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
+        }
+
+        try FileManager.default.copyItem(at: sourceURL, to: temporaryURL)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = [
+            "--force",
+            "--sign", identity,
+            "--identifier", identifier,
+            "--timestamp=none",
+            temporaryURL.path,
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.standardError
+
+        try process.run()
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0 else {
+            throw SigningError.codesignFailed(process.terminationStatus)
+        }
+
+        let outputURL = directoryURL.appendingPathComponent(
+            signedOutputFileName(productName: name, identity: identity, identifier: identifier)
+        )
+        let renameStatus = temporaryURL.path.withCString { source in
+            outputURL.path.withCString { destination in
+                rename(source, destination)
+            }
+        }
+        guard renameStatus == 0 else {
+            let code = errno
+            throw SigningError.renameFailed(
+                source: temporaryURL.path,
+                destination: outputURL.path,
+                code: code
+            )
+        }
+        didRename = true
+        return outputURL.path
+        #else
+        throw SigningError.unsupportedPlatform
+        #endif
     }
 
     public func fetchProducts() throws -> [ProductInfo] {
