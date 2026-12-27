@@ -203,7 +203,6 @@ struct CLIIntegrationFixture {
         environment["GIT_CONFIG_NOSYSTEM"] = "1"
         environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
         environment["GIT_ALLOW_PROTOCOL"] = "file"
-        environment["_"] = "/usr/bin/swift"
         return environment
     }
 
